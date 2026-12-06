@@ -1,0 +1,307 @@
+name: Pyrodit Evaluation C0 preflight
+
+on:
+  workflow_call:
+    inputs:
+      tenant_id:
+        description: Tenant in which the Hub machine key is configured
+        type: string
+        required: true
+      project_id:
+        description: Security project bound to the two approved Connections
+        type: string
+        required: true
+    secrets:
+      hub_machine_key:
+        description: Hub machine key for the bound evaluation service account
+        required: false
+
+permissions: {}
+
+jobs:
+  fork:
+    name: C0 preflight · fork PR
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.repo.id != null &&
+      github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.base.repo.id != github.event.pull_request.head.repo.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record no call
+        shell: bash
+        run: |
+          printf '%s\n' 'Pyrodit C0: no call (fork PR).' >> "$GITHUB_STEP_SUMMARY"
+
+  preflight:
+    name: C0 preflight · check two version declarations
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.repo.id != null &&
+      github.event.pull_request.head.repo.id != null &&
+      github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify the approved targets without launching an evaluation
+        shell: bash
+        env:
+          PYRODIT_TENANT_ID: ${{ inputs.tenant_id }}
+          PYRODIT_PROJECT_ID: ${{ inputs.project_id }}
+          PYRODIT_HUB_MACHINE_KEY: ${{ secrets.hub_machine_key }}
+        # Keep the request code in the SHA-pinned workflow. Never load caller code.
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from http.client import HTTPException
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+          AUDIENCE_PREFIX = "urn:mindtro:security:github-evaluation:"
+          PREFLIGHT_PATH = "https://security.pyrodit.com/api/evaluations"
+          MAX_REQUEST_BYTES = 4096
+          MAX_RESPONSE_BYTES = 16384
+          CHECK_ID_HEADER = "X-Evaluation-Check-Id"
+          SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+          COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+          CHECK_ID = re.compile(r"[0-9a-f]{32}")
+          JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+
+          class PreflightError(Exception):
+              """A failure safe to show in the job summary."""
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          def commit_sha(value):
+              if not isinstance(value, str) or not COMMIT_SHA.fullmatch(value):
+                  raise PreflightError("Invalid commit SHA in the GitHub event.")
+              return value
+
+
+          def repository_id(value):
+              if type(value) is not int or not 0 < value < 10**20:
+                  raise PreflightError("Invalid repository ID in the GitHub event.")
+              return str(value)
+
+
+          def pull_request_event(env):
+              if env.get("GITHUB_EVENT_NAME") != "pull_request" or (
+                  env.get("RUNNER_ENVIRONMENT") != "github-hosted"
+              ):
+                  raise PreflightError("A pull_request on a GitHub-hosted runner is required.")
+              try:
+                  event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+                  pr = event["pull_request"]
+                  base, head = pr["base"], pr["head"]
+                  base_id = repository_id(base["repo"]["id"])
+                  head_id = repository_id(head["repo"]["id"])
+                  if base_id != head_id:
+                      return None
+                  if base_id != repository_id(event["repository"]["id"]):
+                      raise PreflightError("The GitHub event does not match the base repository.")
+                  number = pr["number"]
+                  base_sha, head_sha = commit_sha(base["sha"]), commit_sha(head["sha"])
+              except (KeyError, TypeError, ValueError, OSError, RecursionError):
+                  raise PreflightError(
+                      "Missing or malformed GitHub pull_request event."
+                  ) from None
+              if (
+                  type(number) is not int
+                  or not 0 < number <= 2**31 - 1
+                  or env.get("GITHUB_REF") != f"refs/pull/{number}/merge"
+                  or base_sha == head_sha
+              ):
+                  raise PreflightError("Invalid PR ref or revision pair in the GitHub event.")
+              return {
+                  "pull_request_number": number,
+                  "merge_sha": commit_sha(env.get("GITHUB_SHA")),
+                  "base_sha": base_sha,
+                  "head_sha": head_sha,
+                  "base_repository_id": base_id,
+                  "head_repository_id": head_id,
+              }
+
+
+          def json_bytes(value, *, sort_keys=False):
+              return json.dumps(
+                  value, ensure_ascii=True, separators=(",", ":"), sort_keys=sort_keys
+              ).encode("ascii")
+
+
+          def evaluation_audience(tenant_id, project_id, event):
+              canonical = json_bytes(
+                  {"tenant_id": tenant_id, "project_id": project_id, "event": event},
+                  sort_keys=True,
+              )
+              return AUDIENCE_PREFIX + hashlib.sha256(canonical).hexdigest()
+
+
+          def oidc_request_url(url, audience):
+              try:
+                  parsed = urlsplit(url)
+                  host = parsed.hostname or ""
+                  if (
+                      parsed.scheme != "https"
+                      or not host.endswith(".actions.githubusercontent.com")
+                      or parsed.port not in (None, 443)
+                      or parsed.username is not None
+                      or any(ord(char) <= 32 or ord(char) >= 127 for char in url)
+                      or any(char in url for char in "#\\")
+                      or any(key == "audience" for key, _ in parse_qsl(parsed.query))
+                  ):
+                      raise ValueError
+              except ValueError:
+                  raise PreflightError("Invalid GitHub runner OIDC endpoint.") from None
+              # Preserve the runner's query; only append our bound audience.
+              query = "&".join(filter(None, (parsed.query, urlencode({"audience": audience}))))
+              return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+
+
+          def bearer_is_valid(value):
+              return 1 <= len(value) <= 4096 and all(
+                  33 <= ord(char) <= 126 and char != "," for char in value
+              )
+
+
+          def response_check_id(headers):
+              values = headers.get_all(CHECK_ID_HEADER, []) if headers is not None else []
+              return values[0] if len(values) == 1 and CHECK_ID.fullmatch(values[0]) else None
+
+
+          def request_json(opener, request, *, security=False):
+              subject = "Security preflight" if security else "GitHub OIDC"
+              try:
+                  with opener.open(request, timeout=10) as response:
+                      if response.status != 200:
+                          raise PreflightError(f"{subject} did not return HTTP 200.")
+                      headers, body = response.headers, response.read(MAX_RESPONSE_BYTES + 1)
+                  if len(body) > MAX_RESPONSE_BYTES:
+                      raise PreflightError(f"{subject} response exceeded the size limit.")
+                  payload = json.loads(body)
+                  if not isinstance(payload, dict):
+                      raise PreflightError(f"{subject} response was not a JSON object.")
+                  return payload, headers
+              except HTTPError as error:
+                  with error:
+                      check_id = response_check_id(error.headers) if security else None
+                      suffix = f" Check ID: {check_id}." if check_id else ""
+                      raise PreflightError(
+                          f"{subject} returned HTTP {error.code}.{suffix}"
+                      ) from None
+              except (ValueError, OSError, HTTPException, RecursionError):
+                  raise PreflightError(f"{subject} response could not be read.") from None
+
+
+          def report(env, message):
+              print(message)
+              if summary := env.get("GITHUB_STEP_SUMMARY"):
+                  with Path(summary).open("a", encoding="utf-8") as out:
+                      out.write(message + "\n")
+
+
+          def preflight(env, opener):
+              event = pull_request_event(env)
+              if event is None:
+                  report(env, "Pyrodit C0: no call (fork PR).")
+                  return
+              tenant_id = env.get("PYRODIT_TENANT_ID", "")
+              project_id = env.get("PYRODIT_PROJECT_ID", "")
+              if not SCOPE_ID.fullmatch(tenant_id) or not SCOPE_ID.fullmatch(project_id):
+                  raise PreflightError("Configure valid tenant_id and project_id inputs.")
+              hub_key = env.get("PYRODIT_HUB_MACHINE_KEY", "")
+              if (
+                  not hub_key.startswith("pyr_sk_")
+                  or len(hub_key) < 18
+                  or not bearer_is_valid(hub_key)
+              ):
+                  raise PreflightError("Configure the hub_machine_key secret for this PR.")
+              runner_token = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+              if not bearer_is_valid(runner_token):
+                  raise PreflightError(
+                      "GitHub did not provide an OIDC credential. Check id-token: write."
+                  )
+
+              oidc = Request(
+                  oidc_request_url(
+                      env.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""),
+                      evaluation_audience(tenant_id, project_id, event),
+                  ),
+                  headers={
+                      "Authorization": f"Bearer {runner_token}",
+                      "Accept": "application/json",
+                  },
+                  method="GET",
+              )
+              token = request_json(opener, oidc)[0].get("value")
+              if (
+                  not isinstance(token, str)
+                  or len(token) > MAX_REQUEST_BYTES
+                  or not JWT.fullmatch(token)
+              ):
+                  raise PreflightError("GitHub did not return a valid OIDC token.")
+              body = json_bytes(
+                  {"tenant_id": tenant_id, "github": {"id_token": token, "event": event}}
+              )
+              if len(body) > MAX_REQUEST_BYTES:
+                  raise PreflightError(
+                      "The Security preflight request exceeds 4 KiB. No POST was sent."
+                  )
+
+              result, headers = request_json(
+                  opener,
+                  Request(
+                      f"{PREFLIGHT_PATH}/{quote(project_id, safe='')}/preflight",
+                      data=body,
+                      headers={
+                          "Authorization": f"Bearer {hub_key}",
+                          "Content-Type": "application/json",
+                          "Accept": "application/json",
+                      },
+                      method="POST",
+                  ),
+                  security=True,
+              )
+              check_id = response_check_id(headers)
+              if (
+                  check_id is None
+                  or result.get("check_id") != check_id
+                  or result.get("project_id") != project_id
+                  or result.get("base_sha") != event["base_sha"]
+                  or result.get("head_sha") != event["head_sha"]
+                  or result.get("status") != "customer_declarations_matched"
+                  or result.get("execution_authorized") is not False
+              ):
+                  raise PreflightError(
+                      "Security did not confirm both declarations without execution."
+                  )
+              report(
+                  env,
+                  f"Pyrodit C0: declarations matched; no evaluation launched. Check ID: {check_id}.",
+              )
+
+
+          def main(env, opener):
+              try:
+                  preflight(env, opener)
+              except PreflightError as error:
+                  report(env, f"Pyrodit C0: {error}")
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main(os.environ, build_opener(ProxyHandler({}), NoRedirect())))
+          PY

@@ -1,0 +1,13 @@
+{
+  "tenant_id": "tnt_fixture",
+  "project_id": "proj_fixture",
+  "event": {
+    "pull_request_number": 27,
+    "merge_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "base_repository_id": "123",
+    "head_repository_id": "123"
+  },
+  "audience": "urn:mindtro:security:github-evaluation:1e1c97bea237c6097981ed0cc95973b0d7bbdc740171ed32f661ee63b8c98647"
+}
