@@ -68,6 +68,7 @@ jobs:
           AUDIENCE_PREFIX = "urn:mindtro:security:github-evaluation:"
           PREFLIGHT_PATH = "https://security.pyrodit.com/api/evaluations"
           MAX_REQUEST_BYTES = 4096
+          MAX_RUNNER_CREDENTIAL_CHARS = 16 * 1024
           MAX_RESPONSE_BYTES = 16384
           CHECK_ID_HEADER = "X-Evaluation-Check-Id"
           SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -170,10 +171,28 @@ jobs:
               return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
 
 
-          def bearer_is_valid(value):
-              return 1 <= len(value) <= 4096 and all(
-                  33 <= ord(char) <= 126 and char != "," for char in value
-              )
+          def bearer_characters_are_valid(value):
+              return all(33 <= ord(char) <= 126 and char != "," for char in value)
+
+
+          def runner_oidc_credential(env):
+              # This credential goes only to GitHub, not into the Security request.
+              value = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+              length = len(value)
+              if not length:
+                  raise PreflightError(
+                      "GitHub runner OIDC credential is missing (0 characters). Check id-token: write."
+                  )
+              if length > MAX_RUNNER_CREDENTIAL_CHARS:
+                  raise PreflightError(
+                      f"GitHub runner OIDC credential: {length} characters > "
+                      f"{MAX_RUNNER_CREDENTIAL_CHARS}."
+                  )
+              if not bearer_characters_are_valid(value):
+                  raise PreflightError(
+                      f"GitHub runner OIDC credential contains disallowed characters ({length} characters)."
+                  )
+              return value
 
 
           def response_check_id(headers):
@@ -224,15 +243,11 @@ jobs:
               hub_key = env.get("PYRODIT_HUB_MACHINE_KEY", "")
               if (
                   not hub_key.startswith("pyr_sk_")
-                  or len(hub_key) < 18
-                  or not bearer_is_valid(hub_key)
+                  or not 18 <= len(hub_key) <= MAX_REQUEST_BYTES
+                  or not bearer_characters_are_valid(hub_key)
               ):
                   raise PreflightError("Configure the hub_machine_key secret for this PR.")
-              runner_token = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
-              if not bearer_is_valid(runner_token):
-                  raise PreflightError(
-                      "GitHub did not provide an OIDC credential. Check id-token: write."
-                  )
+              runner_token = runner_oidc_credential(env)
 
               oidc = Request(
                   oidc_request_url(
@@ -246,18 +261,23 @@ jobs:
                   method="GET",
               )
               token = request_json(opener, oidc)[0].get("value")
-              if (
-                  not isinstance(token, str)
-                  or len(token) > MAX_REQUEST_BYTES
-                  or not JWT.fullmatch(token)
-              ):
-                  raise PreflightError("GitHub did not return a valid OIDC token.")
+              if not isinstance(token, str) or not token:
+                  raise PreflightError("GitHub did not return an OIDC token (0 token bytes).")
+              # JSON can contain unpaired surrogates. Count bytes without exposing the value.
+              token_bytes = len(token.encode("utf-8", errors="surrogatepass"))
+              if token_bytes > MAX_REQUEST_BYTES:
+                  raise PreflightError(
+                      f"GitHub OIDC token: {token_bytes} bytes > {MAX_REQUEST_BYTES}."
+                  )
+              if not JWT.fullmatch(token):
+                  raise PreflightError(f"GitHub OIDC token: {token_bytes} bytes; invalid JWT format.")
               body = json_bytes(
                   {"tenant_id": tenant_id, "github": {"id_token": token, "event": event}}
               )
               if len(body) > MAX_REQUEST_BYTES:
                   raise PreflightError(
-                      "The Security preflight request exceeds 4 KiB. No POST was sent."
+                      f"Security preflight request: {len(body)} bytes > {MAX_REQUEST_BYTES}. "
+                      "No POST was sent."
                   )
 
               result, headers = request_json(
@@ -289,7 +309,9 @@ jobs:
                   )
               report(
                   env,
-                  f"Pyrodit C0: declarations matched; no evaluation launched. Check ID: {check_id}.",
+                  f"Pyrodit C0: declarations matched; no evaluation launched. Check ID: {check_id}.\n\n"
+                  f"Base SHA: `{event['base_sha']}`\n\n"
+                  f"Head SHA: `{event['head_sha']}`",
               )
 
 

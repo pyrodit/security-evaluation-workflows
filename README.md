@@ -36,8 +36,9 @@ jobs:
 For a same-repository PR, the GitHub-hosted job binds the PR event to the
 [OIDC audience][oidc], then makes one read-only POST to the fixed Security
 preflight endpoint. It does not check out the caller's code. A successful job
-shows the check ID for correlation with the Security audit record. Failed
-requests are not retried and credential values are never printed.
+shows the check ID and both commit SHAs in the job summary for correlation
+with the Security audit record. Failed requests are not retried. Credential
+validation may report lengths but never credential values.
 
 Fork PRs make **no call** even if a repository changes its default
 [fork policy][forks]. If GitHub starts the job, it records `no call (fork PR)`

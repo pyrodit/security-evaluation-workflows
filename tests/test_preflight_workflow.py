@@ -211,7 +211,59 @@ class PreflightWorkflowTest(unittest.TestCase):
             {"tenant_id": TENANT, "github": {"id_token": ID_TOKEN, "event": EVENT}},
         )
         self.assertIn(CHECK_ID, log)
+        self.assertIn(f"Base SHA: `{EVENT['base_sha']}`", log)
+        self.assertIn(f"Head SHA: `{EVENT['head_sha']}`", log)
         self.assertIn("no evaluation launched", log)
+
+    def test_large_runner_credential_goes_only_to_github(self):
+        marker = "synthetic-large-runner-credential"
+        for length in (5000, 16384):
+            with self.subTest(length=length):
+                credential = marker.ljust(length, "x")
+                opener = Opener(Response({"value": ID_TOKEN}), Response(self.result, CHECK_ID))
+                status, log = self.execute(
+                    opener, {"ACTIONS_ID_TOKEN_REQUEST_TOKEN": credential}
+                )
+                self.assertEqual(status, 0)
+                oidc, security = [request for request, _ in opener.requests]
+                self.assertEqual(oidc.get_header("Authorization"), f"Bearer {credential}")
+                self.assertEqual(security.get_header("Authorization"), f"Bearer {HUB_KEY}")
+                self.assertNotIn(marker.encode("ascii"), security.data)
+                self.assertNotIn(marker, log)
+                self.assertNotIn(marker, self.summary_path.read_text(encoding="utf-8"))
+
+    def test_runner_credential_rejections_are_distinct_and_have_no_network(self):
+        marker = "synthetic-invalid-runner-credential"
+        cases = [
+            ("", "GitHub runner OIDC credential is missing (0 characters). Check id-token: write."),
+            (marker.ljust(16385, "x"), "GitHub runner OIDC credential: 16385 characters > 16384."),
+        ]
+        for invalid in (" ", ",", "\r", "\n", "\x7f", "\u00e9"):
+            credential = marker + invalid
+            cases.append((
+                credential,
+                "GitHub runner OIDC credential contains disallowed characters "
+                f"({len(credential)} characters).",
+            ))
+        for credential, message in cases:
+            with self.subTest(message=message):
+                opener = Opener()
+                status, log = self.execute(
+                    opener, {"ACTIONS_ID_TOKEN_REQUEST_TOKEN": credential}
+                )
+                self.assertEqual(status, 1)
+                self.assertEqual(log, f"Pyrodit C0: {message}\n")
+                self.assertNotIn(marker, self.summary_path.read_text(encoding="utf-8"))
+                self.assertEqual(opener.requests, [])
+
+    def test_hub_key_limit_remains_4096(self):
+        opener = Opener()
+        status, log = self.execute(
+            opener, {"PYRODIT_HUB_MACHINE_KEY": HUB_KEY.ljust(4097, "x")}
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("Configure the hub_machine_key secret", log)
+        self.assertEqual(opener.requests, [])
 
     def test_invalid_context_or_missing_credentials_has_no_network(self):
         for override in (
@@ -221,7 +273,6 @@ class PreflightWorkflowTest(unittest.TestCase):
             {"RUNNER_ENVIRONMENT": "self-hosted"},
             {"PYRODIT_PROJECT_ID": "../wrong"},
             {"PYRODIT_HUB_MACHINE_KEY": ""},
-            {"ACTIONS_ID_TOKEN_REQUEST_TOKEN": ""},
             {"GITHUB_EVENT_PATH": ""},
         ):
             with self.subTest(override=override):
@@ -254,12 +305,40 @@ class PreflightWorkflowTest(unittest.TestCase):
                 self.assertIn("Invalid GitHub runner OIDC endpoint", log)
                 self.assertEqual(opener.requests, [])
 
-    def test_invalid_or_oversize_token_has_no_security_post(self):
-        for token in ("not-a-jwt", "a." + "b" * 3950 + ".c"):
-            with self.subTest(length=len(token)):
+    def test_invalid_or_oversize_oidc_token_only_reports_reason_and_bytes(self):
+        for token, message in (
+            (None, "GitHub did not return an OIDC token (0 token bytes)."),
+            ("not-a-jwt", "GitHub OIDC token: 9 bytes; invalid JWT format."),
+            ("\u00e9", "GitHub OIDC token: 2 bytes; invalid JWT format."),
+            ("\ud800", "GitHub OIDC token: 3 bytes; invalid JWT format."),
+            ("a." + "b" * 4093 + ".c", "GitHub OIDC token: 4097 bytes > 4096."),
+        ):
+            with self.subTest(message=message):
                 opener = Opener(Response({"value": token}))
-                self.assertEqual(self.execute(opener)[0], 1)
+                status, log = self.execute(opener)
+                self.assertEqual(status, 1)
+                self.assertEqual(log, f"Pyrodit C0: {message}\n")
                 self.assertEqual(len(opener.requests), 1)
+
+    def test_security_body_limit_counts_serialized_bytes(self):
+        envelope = {"tenant_id": TENANT, "github": {"id_token": "", "event": EVENT}}
+        overhead = len(json.dumps(envelope, separators=(",", ":")).encode("ascii"))
+        for size in (4096, 4097):
+            with self.subTest(size=size):
+                token = "a." + "b" * (size - overhead - 4) + ".c"
+                opener = Opener(Response({"value": token}), Response(self.result, CHECK_ID))
+                status, log = self.execute(opener)
+                if size == 4096:
+                    self.assertEqual(status, 0)
+                    self.assertEqual(len(opener.requests), 2)
+                    self.assertEqual(len(opener.requests[1][0].data), 4096)
+                else:
+                    self.assertEqual(status, 1)
+                    self.assertEqual(
+                        log,
+                        "Pyrodit C0: Security preflight request: 4097 bytes > 4096. No POST was sent.\n",
+                    )
+                    self.assertEqual(len(opener.requests), 1)
 
     def test_unavailable_oidc_has_no_security_post(self):
         error = HTTPError(GITHUB_URL, 503, GITHUB_CREDENTIAL, Message(), io.BytesIO())
