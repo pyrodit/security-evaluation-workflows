@@ -202,10 +202,12 @@ class PreflightWorkflowTest(unittest.TestCase):
             parse_qs(urlsplit(oidc.full_url).query)["audience"], [FIXTURE["audience"]]
         )
         self.assertIsNone(oidc.data)
+        self.assertIsNone(oidc.get_header("User-agent"))
         self.assertEqual(security.get_method(), "POST")
         self.assertEqual(security.full_url, SECURITY_URL)
         self.assertEqual(security.get_header("Authorization"), f"Bearer {HUB_KEY}")
         self.assertEqual(security.get_header("Content-type"), "application/json")
+        self.assertEqual(security.get_header("User-agent"), "Pyrodit-Evaluation-Preflight/1.0")
         self.assertEqual(
             json.loads(security.data),
             {"tenant_id": TENANT, "github": {"id_token": ID_TOKEN, "event": EVENT}},
