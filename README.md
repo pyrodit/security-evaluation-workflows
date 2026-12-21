@@ -1,7 +1,8 @@
 # Pyrodit Security Evaluation workflows
 
 `preflight.yml` checks the two version declarations on a project's approved
-Connections. It does not launch a Scan, call a model, or publish a merge gate.
+Connections. By default it does not launch a measurement or call a model.
+After setup you can opt in to a PRIF quality comparison (see below).
 This repository is the only source of the reusable workflow.
 
 ## Call from a private repository
@@ -33,7 +34,7 @@ jobs:
       hub_machine_key: ${{ secrets.PYRODIT_EVALUATION_HUB_KEY }}
 ```
 
-For a same-repository PR, the GitHub-hosted job binds the PR event to the
+For a same-repository PR, the default GitHub-hosted job binds the PR event to the
 [OIDC audience][oidc], then makes one read-only POST to the fixed Security
 preflight endpoint. It does not check out the caller's code. A successful job
 shows the check ID and both commit SHAs in the job summary for correlation
@@ -46,9 +47,43 @@ without secrets or OIDC permission. If GitHub does not start a private fork's
 workflow, there is no job summary or request. Do not use `pull_request_target`
 or enable secret forwarding to make a fork run.
 
+## Optional quality report
+
+Use this only after the publisher releases a measurement-enabled workflow and
+the project has two approved, version-reporting targets, a GitHub binding and
+an evaluation budget. The bound account needs both `product:evaluation:start`
+and `product:dataset:read`. Add **one line** under the caller's existing `with:`:
+
+```yaml
+      measure: true
+```
+
+No local installation, run IDs or separate launch step are needed. The job
+installs the pinned client in a fresh environment before requesting GitHub
+identity. It sends a single measurement request **instead of** a preflight
+request. Security checks the declarations and starts the approved base/head
+pair. A new pair reserves two run units. Re-running the same request reuses
+the pair; a new head requests a new pair.
+
+The CLI reads the submission receipt and polls only for results. The summary
+shows the check ID, both SHAs, masked references and outcome counts, never
+model text. A regression is reported, not a merge veto. Inconclusive results
+and operational failures fail the job. A polling timeout does not cancel or
+resubmit the pair.
+
+### Publisher checklist
+
+Use the tested evaluation-only wheel as a release asset in this repository
+under `cli-v<VERSION>/pyrodit_evaluation_cli-<VERSION>-py3-none-any.whl`.
+Verify its SHA-256 against the workflow and check the pinned Linux CPython
+dependencies before publishing. Do not ship the server or the general SDK.
+The workflow and Hub must pin the same reviewed workflow commit. If the
+wheel is missing or mismatched the measurement job stops before submission;
+the default check does not install the client.
+
 ## Local tests
 
-The workflow uses Python's standard library. Run the tests with Python 3.11 or
+The default check uses Python's standard library. Run the tests with Python 3.11 or
 later. They load the actual workflow script and use synthetic events and HTTP
 responses; they make no network calls.
 

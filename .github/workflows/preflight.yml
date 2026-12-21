@@ -3,6 +3,10 @@ name: Pyrodit Evaluation C0 preflight
 on:
   workflow_call:
     inputs:
+      measure:
+        description: Request a PRIF quality pair (two run units for a new pair)
+        type: boolean
+        default: false
       tenant_id:
         description: Tenant in which the Hub machine key is configured
         type: string
@@ -35,20 +39,59 @@ jobs:
           printf '%s\n' 'Pyrodit C0: no call (fork PR).' >> "$GITHUB_STEP_SUMMARY"
 
   preflight:
-    name: C0 preflight · check two version declarations
+    name: ${{ inputs.measure && 'PRIF quality · report only' || 'C0 preflight · check two version declarations' }}
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.base.repo.id != null &&
       github.event.pull_request.head.repo.id != null &&
       github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: ${{ inputs.measure && 10 || 2 }}
     permissions:
       id-token: write
+    env:
+      PYRODIT_CLI_VERSION: '0.3.1'
     steps:
-      - name: Verify the approved targets without launching an evaluation
+      - name: Select the Python ABI for the measurement client
+        if: inputs.measure
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install the pinned evaluation-only wheel without caller code
+        if: inputs.measure
+        shell: bash
+        timeout-minutes: 2
+        env:
+          # Linux x86-64 CPython 3.13. Only the publisher controls these bytes.
+          CLI_SHA256: c0c7c83dc03fda779847f7e805f50870c4f04e8f7f3c1a05bb5d130c681b1abb
+          DEPENDENCIES: |
+            annotated-types==0.8.0 --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+            anyio==4.14.2 --hash=sha256:9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494
+            certifi==2026.7.22 --hash=sha256:62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775
+            h11==0.16.0 --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+            httpcore==1.0.9 --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+            httpx==0.28.1 --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
+            idna==3.18 --hash=sha256:7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2
+            pydantic==2.12.5 --hash=sha256:e561593fccf61e8a20fc46dfc2dfe075b8be7d0188df33f221ad1f0139180f9d
+            pydantic-core==2.41.5 --hash=sha256:406bf18d345822d6c21366031003612b9c77b3e29ffdb0f612367352aab7d586
+            pyyaml==6.0.3 --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6
+            typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+            typing-inspection==0.4.2 --hash=sha256:4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7
+        run: |
+          set -euo pipefail
+          client="$RUNNER_TEMP/pyrodit-evaluation"
+          python3 -I -m venv "$client"
+          release="https://github.com/pyrodit/security-evaluation-workflows/releases/download/cli-v${PYRODIT_CLI_VERSION}"
+          wheel="pyrodit_evaluation_cli-${PYRODIT_CLI_VERSION}-py3-none-any.whl"
+          printf '%s\n' "pyrodit-evaluation-cli @ $release/$wheel --hash=sha256:$CLI_SHA256" "$DEPENDENCIES" |
+            "$client/bin/python" -I -m pip --isolated install --disable-pip-version-check \
+              --only-binary=:all: --require-hashes --no-cache-dir -r /dev/stdin
+          "$client/bin/python" -I -m pip --isolated check
+          printf '%s\n' "$client/bin" >> "$GITHUB_PATH"
+      - name: Verify the trusted PR and request the selected operation
         shell: bash
         env:
+          PYRODIT_MEASURE: ${{ inputs.measure }}
           PYRODIT_TENANT_ID: ${{ inputs.tenant_id }}
           PYRODIT_PROJECT_ID: ${{ inputs.project_id }}
           PYRODIT_HUB_MACHINE_KEY: ${{ secrets.hub_machine_key }}
@@ -59,14 +102,17 @@ jobs:
           import json
           import os
           import re
+          import subprocess
+          import sys
           from http.client import HTTPException
+          from importlib.metadata import version
           from pathlib import Path
           from urllib.error import HTTPError
           from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
           from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
           AUDIENCE_PREFIX = "urn:mindtro:security:github-evaluation:"
-          PREFLIGHT_PATH = "https://security.pyrodit.com/api/evaluations"
+          SECURITY_ORIGIN = "https://security.pyrodit.com"
           MAX_REQUEST_BYTES = 4096
           MAX_RUNNER_CREDENTIAL_CHARS = 16 * 1024
           MAX_RESPONSE_BYTES = 16384
@@ -200,10 +246,9 @@ jobs:
               return values[0] if len(values) == 1 and CHECK_ID.fullmatch(values[0]) else None
 
 
-          def request_json(opener, request, *, security=False):
-              subject = "Security preflight" if security else "GitHub OIDC"
+          def request_json(opener, request, *, subject="GitHub OIDC", timeout=10):
               try:
-                  with opener.open(request, timeout=10) as response:
+                  with opener.open(request, timeout=timeout) as response:
                       if response.status != 200:
                           raise PreflightError(f"{subject} did not return HTTP 200.")
                       headers, body = response.headers, response.read(MAX_RESPONSE_BYTES + 1)
@@ -212,10 +257,10 @@ jobs:
                   payload = json.loads(body)
                   if not isinstance(payload, dict):
                       raise PreflightError(f"{subject} response was not a JSON object.")
-                  return payload, headers
+                  return payload, headers, body
               except HTTPError as error:
                   with error:
-                      check_id = response_check_id(error.headers) if security else None
+                      check_id = response_check_id(error.headers) if request.get_method() == "POST" else None
                       suffix = f" Check ID: {check_id}." if check_id else ""
                       raise PreflightError(
                           f"{subject} returned HTTP {error.code}.{suffix}"
@@ -231,11 +276,46 @@ jobs:
                       out.write(message + "\n")
 
 
-          def preflight(env, opener):
+          def require_cli(expected):
+              # The release supplies the wheel set. Never resolve packages from PR inputs.
+              try:
+                  installed = version("pyrodit-evaluation-cli")
+                  from redteam_sdk.evaluation import read_receipt
+                  from redteam_sdk.evaluation_cli import main as cli
+              except ImportError:
+                  raise PreflightError("Evaluation CLI is unavailable. No POST was sent.") from None
+              if installed != expected or not callable(cli) or not callable(read_receipt):
+                  raise PreflightError("Evaluation CLI version mismatch. No POST was sent.")
+
+
+          def wait_for_report(env, receipt):
+              # Only the sanitized receipt and read credential cross this boundary.
+              try:
+                  run = subprocess.run(
+                      [sys.executable, "-I", "-m", "redteam_sdk.evaluation_cli",
+                       "--origin", SECURITY_ORIGIN, "--project", env["PYRODIT_PROJECT_ID"],
+                       "--tenant", env["PYRODIT_TENANT_ID"], "--receipt-stdin", "--format", "summary"],
+                      input=receipt,
+                      env={"PYRODIT_EVALUATION_HUB_KEY": env["PYRODIT_HUB_MACHINE_KEY"]},
+                      capture_output=True, timeout=330, check=False,
+                  )
+                  if run.returncode not in (0, 1) or not run.stdout:
+                      raise PreflightError("Quality report unavailable; the pair was not resubmitted.")
+                  report(env, run.stdout.decode("utf-8").rstrip())
+              except (OSError, subprocess.TimeoutExpired, UnicodeError):
+                  raise PreflightError("Quality report interrupted; the pair was not resubmitted.") from None
+              return run.returncode
+
+
+          def evaluate(env, opener):
               event = pull_request_event(env)
               if event is None:
                   report(env, "Pyrodit C0: no call (fork PR).")
-                  return
+                  return 0
+              mode = env.get("PYRODIT_MEASURE", "false")
+              if mode not in ("true", "false"):
+                  raise PreflightError("Invalid measure input.")
+              measure = mode == "true"
               tenant_id = env.get("PYRODIT_TENANT_ID", "")
               project_id = env.get("PYRODIT_PROJECT_ID", "")
               if not SCOPE_ID.fullmatch(tenant_id) or not SCOPE_ID.fullmatch(project_id):
@@ -247,6 +327,8 @@ jobs:
                   or not bearer_characters_are_valid(hub_key)
               ):
                   raise PreflightError("Configure the hub_machine_key secret for this PR.")
+              if measure:
+                  require_cli(env.get("PYRODIT_CLI_VERSION"))
               runner_token = runner_oidc_credential(env)
 
               oidc = Request(
@@ -274,16 +356,18 @@ jobs:
               body = json_bytes(
                   {"tenant_id": tenant_id, "github": {"id_token": token, "event": event}}
               )
+              subject = "Security measurement" if measure else "Security preflight"
               if len(body) > MAX_REQUEST_BYTES:
                   raise PreflightError(
-                      f"Security preflight request: {len(body)} bytes > {MAX_REQUEST_BYTES}. "
+                      f"{subject} request: {len(body)} bytes > {MAX_REQUEST_BYTES}. "
                       "No POST was sent."
                   )
 
-              result, headers = request_json(
+              operation = "measurements" if measure else "preflight"
+              result, headers, raw = request_json(
                   opener,
                   Request(
-                      f"{PREFLIGHT_PATH}/{quote(project_id, safe='')}/preflight",
+                      f"{SECURITY_ORIGIN}/api/evaluations/{quote(project_id, safe='')}/{operation}",
                       data=body,
                       headers={
                           "Authorization": f"Bearer {hub_key}",
@@ -293,7 +377,8 @@ jobs:
                       },
                       method="POST",
                   ),
-                  security=True,
+                  subject=subject,
+                  timeout=30 if measure else 10,
               )
               check_id = response_check_id(headers)
               if (
@@ -302,7 +387,13 @@ jobs:
                   or result.get("project_id") != project_id
                   or result.get("base_sha") != event["base_sha"]
                   or result.get("head_sha") != event["head_sha"]
-                  or result.get("status") != "customer_declarations_matched"
+              ):
+                  raise PreflightError("Security did not confirm this PR and project.")
+              if measure:
+                  report(env, f"Pyrodit PR #{event['pull_request_number']} · Check ID: {check_id}.\n")
+                  return wait_for_report(env, raw)
+              if (
+                  result.get("status") != "customer_declarations_matched"
                   or result.get("execution_authorized") is not False
               ):
                   raise PreflightError(
@@ -314,15 +405,16 @@ jobs:
                   f"Base SHA: `{event['base_sha']}`\n\n"
                   f"Head SHA: `{event['head_sha']}`",
               )
+              return 0
 
 
           def main(env, opener):
               try:
-                  preflight(env, opener)
+                  return evaluate(env, opener)
               except PreflightError as error:
-                  report(env, f"Pyrodit C0: {error}")
+                  label = "PRIF" if env.get("PYRODIT_MEASURE") == "true" else "C0"
+                  report(env, f"Pyrodit {label}: {error}")
                   return 1
-              return 0
 
 
           if __name__ == "__main__":

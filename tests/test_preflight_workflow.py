@@ -8,6 +8,8 @@ import unittest
 from contextlib import redirect_stdout
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
@@ -18,7 +20,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "preflight.yml"
 WORKFLOW = yaml.load(WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-PREFLIGHT_STEP = WORKFLOW["jobs"]["preflight"]["steps"][0]
+SETUP, INSTALL, PREFLIGHT_STEP = WORKFLOW["jobs"]["preflight"]["steps"]
 SCRIPT = PREFLIGHT_STEP["run"]
 FIXTURE = json.loads(
     (ROOT / "tests/fixtures/github-evaluation-audience.json").read_text(
@@ -32,6 +34,16 @@ GITHUB_CREDENTIAL = "synthetic-runner-credential"
 HUB_KEY = "pyr_sk_synthetic-machine-key"
 ID_TOKEN = "synthetic.test.jwt"
 CHECK_ID = "0123456789abcdef" * 2
+MEASURE = {"PYRODIT_MEASURE": "true"}
+RECEIPT = {
+    "check_id": CHECK_ID,
+    "project_id": PROJECT,
+    "base_sha": EVENT["base_sha"],
+    "head_sha": EVENT["head_sha"],
+    "evaluation_id": "pair_fixture",
+    "baseline_run_id": "sr_fixture_a",
+    "candidate_run_id": "sr_fixture_b",
+}
 
 
 def script_namespace():
@@ -104,6 +116,7 @@ class PreflightWorkflowTest(unittest.TestCase):
             },
         }
         self.env = {
+            **WORKFLOW["jobs"]["preflight"]["env"],
             "GITHUB_EVENT_NAME": "pull_request",
             "GITHUB_REF": "refs/pull/27/merge",
             "GITHUB_SHA": EVENT["merge_sha"],
@@ -138,6 +151,13 @@ class PreflightWorkflowTest(unittest.TestCase):
         return status, output
 
     def test_job_boundary_and_fork_summary_shell(self):
+        inputs = WORKFLOW["on"]["workflow_call"]["inputs"]
+        self.assertEqual(set(inputs), {"project_id", "tenant_id", "measure"})
+        self.assertEqual(inputs["measure"]["type"], "boolean")
+        self.assertEqual(inputs["measure"]["default"], "false")
+        self.assertEqual(
+            PREFLIGHT_STEP["env"]["PYRODIT_MEASURE"], "${{ inputs.measure }}"
+        )
         fork, request = WORKFLOW["jobs"]["fork"], WORKFLOW["jobs"]["preflight"]
         self.assertEqual(set(WORKFLOW["on"]), {"workflow_call"})
         self.assertEqual(WORKFLOW["permissions"], {})
@@ -146,8 +166,22 @@ class PreflightWorkflowTest(unittest.TestCase):
         for job in (fork, request):
             self.assertEqual(job["runs-on"], "ubuntu-24.04")
             self.assertIn("github.event_name == 'pull_request'", job["if"])
-            self.assertEqual(len(job["steps"]), 1)
-            self.assertNotIn("uses", job["steps"][0])
+        self.assertEqual(len(fork["steps"]), 1)
+        self.assertNotIn("uses", fork["steps"][0])
+        self.assertIn("C0 preflight · check two version declarations", request["name"])
+        for step in (SETUP, INSTALL):
+            self.assertEqual(step["if"], "inputs.measure")
+            self.assertNotIn("secrets.", str(step))
+        self.assertRegex(SETUP["uses"], r"^actions/setup-python@[a-f0-9]{40}$")
+        self.assertEqual(SETUP["with"]["python-version"], "3.13")
+        self.assertNotIn("uses", PREFLIGHT_STEP)
+        self.assertNotIn("${{", INSTALL["run"])
+        self.assertIn("--require-hashes", INSTALL["run"])
+        self.assertIn("--only-binary=:all:", INSTALL["run"])
+        self.assertRegex(INSTALL["env"]["CLI_SHA256"], "^[a-f0-9]{64}$")
+        for line in INSTALL["env"]["DEPENDENCIES"].splitlines():
+            self.assertRegex(line, r"^[-a-z0-9]+==[\d.]+ --hash=sha256:[a-f0-9]{64}$")
+        subprocess.run(["bash", "-n"], input=INSTALL["run"], text=True, check=True)
         repo_comparison = "github.event.pull_request.base.repo.id {} github.event.pull_request.head.repo.id"
         self.assertIn(repo_comparison.format("!="), fork["if"])
         self.assertIn(repo_comparison.format("=="), request["if"])
@@ -216,6 +250,131 @@ class PreflightWorkflowTest(unittest.TestCase):
         self.assertIn(f"Base SHA: `{EVENT['base_sha']}`", log)
         self.assertIn(f"Head SHA: `{EVENT['head_sha']}`", log)
         self.assertIn("no evaluation launched", log)
+
+    def test_measure_submits_once_and_only_passes_receipt_to_cli(self):
+        self.namespace["require_cli"] = lambda _: None
+        for code in (0, 1, 2):
+            with self.subTest(code=code), patch("subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess(
+                    [], code, b"Masked report\n", HUB_KEY.encode()
+                )
+                opener = Opener(
+                    Response({"value": ID_TOKEN}), Response(RECEIPT, CHECK_ID)
+                )
+                status, log = self.execute(opener, MEASURE)
+                self.assertEqual(status, int(bool(code)))
+                (oidc, oidc_timeout), (security, post_timeout) = opener.requests
+                self.assertEqual((oidc_timeout, post_timeout), (10, 30))
+                self.assertEqual(oidc.get_method(), "GET")
+                self.assertEqual(
+                    parse_qs(urlsplit(oidc.full_url).query)["audience"],
+                    [FIXTURE["audience"]],
+                )
+                self.assertEqual(security.get_method(), "POST")
+                self.assertEqual(
+                    security.full_url,
+                    f"https://security.pyrodit.com/api/evaluations/{PROJECT}/measurements",
+                )
+                self.assertEqual(
+                    json.loads(security.data),
+                    {
+                        "tenant_id": TENANT,
+                        "github": {"event": EVENT, "id_token": ID_TOKEN},
+                    },
+                )
+                run.assert_called_once()
+                argv = run.call_args.args[0]
+                self.assertIn("--receipt-stdin", argv)
+                self.assertNotIn("--definition", argv)
+                self.assertNotIn(HUB_KEY, argv)
+                self.assertEqual(argv[argv.index("--format") + 1], "summary")
+                self.assertEqual(json.loads(run.call_args.kwargs["input"]), RECEIPT)
+                self.assertEqual(
+                    run.call_args.kwargs["env"], {"PYRODIT_EVALUATION_HUB_KEY": HUB_KEY}
+                )
+                self.assertIn(CHECK_ID, log)
+                self.assertEqual("Masked report" in log, code != 2)
+
+    def test_failed_measurement_never_starts_result_polling(self):
+        self.namespace["require_cli"] = lambda _: None
+        headers = Message()
+        headers["X-Evaluation-Check-Id"] = CHECK_ID
+        refusal = HTTPError(SECURITY_URL, 409, HUB_KEY, headers, io.BytesIO())
+        opener = Opener(Response({"value": ID_TOKEN}), refusal)
+        with patch("subprocess.run") as run:
+            status, log = self.execute(opener, MEASURE)
+            run.assert_not_called()
+        self.assertEqual(status, 1)
+        self.assertIn("Security measurement returned HTTP 409", log)
+        self.assertIn(CHECK_ID, log)
+        self.assertEqual(len(opener.requests), 2)
+
+    def test_interrupted_report_does_not_resubmit_or_print_partial_data(self):
+        self.namespace["require_cli"] = lambda _: None
+        opener = Opener(Response({"value": ID_TOKEN}), Response(RECEIPT, CHECK_ID))
+        error = subprocess.TimeoutExpired("report", 330, output=HUB_KEY.encode())
+        with patch("subprocess.run", side_effect=error) as run:
+            status, log = self.execute(opener, MEASURE)
+            run.assert_called_once()
+        self.assertEqual(status, 1)
+        self.assertIn("the pair was not resubmitted", log)
+        self.assertIn(CHECK_ID, log)
+        self.assertEqual(len(opener.requests), 2)
+
+    def test_no_network_for_missing_cli_bad_mode_or_measurement_fork(self):
+        opener = Opener()
+        with patch.dict("sys.modules", {"redteam_sdk": None}):
+            self.assertEqual(self.execute(opener, MEASURE)[0], 1)
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "redteam_sdk.evaluation": SimpleNamespace(
+                        read_receipt=lambda: None
+                    ),
+                    "redteam_sdk.evaluation_cli": SimpleNamespace(main=lambda: 0),
+                },
+            ),
+            patch.dict(self.namespace, {"version": lambda _: "0.3.0"}),
+        ):
+            self.assertEqual(self.execute(opener, MEASURE)[0], 1)
+        self.assertEqual(self.execute(opener, {"PYRODIT_MEASURE": "yes"})[0], 1)
+        self.github_event["pull_request"]["head"]["repo"]["id"] = 456
+        self.assertEqual(self.execute(opener, MEASURE)[0], 0)
+        self.assertFalse(opener.requests)
+
+    def test_cli_receives_the_original_bytes_for_duplicate_detection(self):
+        self.namespace["require_cli"] = lambda _: None
+        raw = b'{"project_id":"another",' + json.dumps(RECEIPT).encode()[1:]
+        response = Response(RECEIPT, CHECK_ID)
+        response.write(raw)
+        response.seek(0)
+        with patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 2, b"", b"")
+            self.assertEqual(
+                self.execute(Opener(Response({"value": ID_TOKEN}), response), MEASURE)[
+                    0
+                ],
+                1,
+            )
+            self.assertEqual(run.call_args.kwargs["input"], raw)
+
+    def test_mismatched_launch_never_reads_or_resubmits(self):
+        self.namespace["require_cli"] = lambda _: None
+        for key, value in (
+            ("check_id", "a" * 32),
+            ("project_id", "other"),
+            ("base_sha", EVENT["head_sha"]),
+            ("head_sha", EVENT["base_sha"]),
+        ):
+            with self.subTest(key=key), patch("subprocess.run") as run:
+                opener = Opener(
+                    Response({"value": ID_TOKEN}),
+                    Response(RECEIPT | {key: value}, CHECK_ID),
+                )
+                self.assertEqual(self.execute(opener, MEASURE)[0], 1)
+                self.assertEqual(len(opener.requests), 2)
+                run.assert_not_called()
 
     def test_large_runner_credential_goes_only_to_github(self):
         marker = "synthetic-large-runner-credential"
