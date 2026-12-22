@@ -1,18 +1,21 @@
 # Pyrodit Security Evaluation workflows
 
-`preflight.yml` checks the two version declarations on a project's approved
-Connections. By default it does not launch a measurement or call a model.
-After setup you can opt in to a PRIF quality comparison (see below).
-This repository is the only source of the reusable workflow.
+`preflight.yml` looks at a pull request of your repository and at the two deployments
+of a Security project, one for the base and one for the head commit. By default it only
+compares the version both of them declare: nothing is measured and no model is called.
+With one more line it measures the quality of both versions (see below).
+
+This repository is the only source of the reusable workflow and of the client it
+installs. The client also works in any other CI and with your own installation of
+Security: every [release][releases] has its readme beside it.
 
 ## Call from a private repository
 
-Once the reusable workflow is published, set `PYRODIT_EVALUATION_TENANT_ID` and
-`PYRODIT_EVALUATION_PROJECT_ID` as repository variables. Put the bound service
-account's Hub key (with `product:evaluation:start`) in
-`PYRODIT_EVALUATION_HUB_KEY`, a repository secret. Use the **same full commit SHA**
-in the caller and the Hub's trusted workflow setting. A private caller can be in
-a personal account; it needs [access to public reusable workflows][access].
+Set `PYRODIT_EVALUATION_TENANT_ID` and `PYRODIT_EVALUATION_PROJECT_ID` as repository
+variables. Put the bound service account's Hub key (with `product:evaluation:start`) in
+`PYRODIT_EVALUATION_HUB_KEY`, a repository secret. Use the **same full commit SHA** in
+the caller and the Hub's trusted workflow setting. A private caller can be in a personal
+account; it needs [access to public reusable workflows][access].
 
 ```yaml
 name: Pyrodit Evaluation preflight
@@ -34,12 +37,19 @@ jobs:
       hub_machine_key: ${{ secrets.PYRODIT_EVALUATION_HUB_KEY }}
 ```
 
-For a same-repository PR, the default GitHub-hosted job binds the PR event to the
-[OIDC audience][oidc], then makes one read-only POST to the fixed Security
-preflight endpoint. It does not check out the caller's code. A successful job
-shows the check ID and both commit SHAs in the job summary for correlation
-with the Security audit record. Failed requests are not retried. Credential
-validation may report lengths but never credential values.
+Both deployments have to report their commit before this job asks. If a job of the same
+workflow deploys the head commit, add `needs: <that job>`.
+
+The job installs the pinned client into an environment of its own and never checks out
+your code. The client takes the pull request from the runner's event, asks GitHub for
+one identity token bound to this tenant, project and event ([OIDC audience][oidc]) and
+sends one request to Security.
+
+The job summary shows the check ID and both commit SHAs, to find the request in the
+Security audit record. A failure shows a code, the side it is about, the check ID and
+what to do next. A refused request is not repeated, because its token works once:
+re-run the job when the cause is gone. The length of a credential may be reported, its
+value never.
 
 Fork PRs make **no call** even if a repository changes its default
 [fork policy][forks]. If GitHub starts the job, it records `no call (fork PR)`
@@ -49,43 +59,48 @@ or enable secret forwarding to make a fork run.
 
 ## Optional quality report
 
-Use this only after the publisher releases a measurement-enabled workflow and
-the project has two approved, version-reporting targets, a GitHub binding and
-an evaluation budget. The bound account needs both `product:evaluation:start`
-and `product:dataset:read`. Add **one line** under the caller's existing `with:`:
+The project needs two approved, version-reporting targets, a GitHub binding and an
+evaluation budget. The bound account needs both `product:evaluation:start` and
+`product:dataset:read`. Add **one line** under the caller's existing `with:`:
 
 ```yaml
       measure: true
 ```
 
-No local installation, run IDs or separate launch step are needed. The job
-installs the pinned client in a fresh environment before requesting GitHub
-identity. It sends a single measurement request **instead of** a preflight
-request. Security checks the declarations and starts the approved base/head
-pair. A new pair reserves two run units. Re-running the same request reuses
-the pair; a new head requests a new pair.
+The job then sends a measurement request **instead of** a check, waits up to five
+minutes for the result and writes the report into the job summary: the check ID, both SHAs, the outcome
+counts with masked references, and the side and cause of a missing verdict. It never
+shows model text.
 
-The CLI reads the submission receipt and polls only for results. The summary
-shows the check ID, both SHAs, masked references and outcome counts, never
-model text. A regression is reported, not a merge veto. Inconclusive results
-and operational failures fail the job. A polling timeout does not cancel or
-resubmit the pair.
+A new pair of commits reserves two run units. Re-running the job finds the same pair and
+costs nothing, unless the binding, an approval, a Connection, the policy or the
+published questions were renewed in between: then the same commits are measured again.
+Stopping the job or running out of time does not stop the measurement.
 
-### Publisher checklist
+A regression is reported, not a merge veto. A question without a verdict fails the job,
+and so does a request that Security refuses.
 
-Use the tested evaluation-only wheel as a release asset in this repository
-under `cli-v<VERSION>/pyrodit_evaluation_cli-<VERSION>-py3-none-any.whl`.
-Verify its SHA-256 against the workflow and check the pinned Linux CPython
-dependencies before publishing. Do not ship the server or the general SDK.
-The workflow and Hub must pin the same reviewed workflow commit. If the
-wheel is missing or mismatched the measurement job stops before submission;
-the default check does not install the client.
+Commit `c2e7126` and older ones install client 0.3.1, which cannot read the receipts of
+today's Security. Their default check works. For `measure: true` use a newer commit.
+
+## Publish a client
+
+1. Take the wheel from the artifact `evaluation-cli-<sha>` of Security's CI, or build it
+   from the same commit. Both have the SHA-256 that this CI prints.
+2. Create the release `cli-v<VERSION>` of this repository with the wheel, its readme and
+   the SHA-256. Do not ship the server or the general SDK.
+3. Change version and SHA-256 in `preflight.yml`. The tests of the pull request install
+   the release on the runner the packages are pinned for.
+4. After the merge, give the full commit SHA to the Hub's trusted workflow setting, then
+   to the callers.
+
+If the file is missing or has other bytes, the job stops before it asks for an identity
+token.
 
 ## Local tests
 
-The default check uses Python's standard library. Run the tests with Python 3.11 or
-later. They load the actual workflow script and use synthetic events and HTTP
-responses; they make no network calls.
+The tests run the shell blocks of the workflow with stand-ins for Python and the client.
+They make no network calls. The client is tested where it is built.
 
 ```sh
 python3 -m venv .venv
@@ -93,6 +108,7 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+[releases]: https://github.com/pyrodit/security-evaluation-workflows/releases
 [access]: https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#access-to-reusable-workflows
 [oidc]: https://docs.github.com/en/actions/reference/security/oidc#methods-for-requesting-the-oidc-token
 [forks]: https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request

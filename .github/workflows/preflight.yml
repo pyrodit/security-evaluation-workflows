@@ -46,24 +46,22 @@ jobs:
       github.event.pull_request.head.repo.id != null &&
       github.event.pull_request.base.repo.id == github.event.pull_request.head.repo.id
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.measure && 10 || 2 }}
+    # Installing ends after 2 minutes, the command after 5.
+    timeout-minutes: 10
     permissions:
       id-token: write
-    env:
-      PYRODIT_CLI_VERSION: '0.3.1'
     steps:
-      - name: Select the Python ABI for the measurement client
-        if: inputs.measure
+      - name: Select the Python of the pinned packages
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - name: Install the pinned evaluation-only wheel without caller code
-        if: inputs.measure
+      - name: Install the pinned evaluation client without caller code
         shell: bash
         timeout-minutes: 2
         env:
           # Linux x86-64 CPython 3.13. Only the publisher controls these bytes.
-          CLI_SHA256: c0c7c83dc03fda779847f7e805f50870c4f04e8f7f3c1a05bb5d130c681b1abb
+          CLIENT_VERSION: '0.4.0'
+          CLIENT_SHA256: aafd20745910cf695dc17e8bd01b8e906c06a6eccb18c159b34576a965340177
           DEPENDENCIES: |
             annotated-types==0.8.0 --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
             anyio==4.14.2 --hash=sha256:9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494
@@ -81,342 +79,22 @@ jobs:
           set -euo pipefail
           client="$RUNNER_TEMP/pyrodit-evaluation"
           python3 -I -m venv "$client"
-          release="https://github.com/pyrodit/security-evaluation-workflows/releases/download/cli-v${PYRODIT_CLI_VERSION}"
-          wheel="pyrodit_evaluation_cli-${PYRODIT_CLI_VERSION}-py3-none-any.whl"
-          printf '%s\n' "pyrodit-evaluation-cli @ $release/$wheel --hash=sha256:$CLI_SHA256" "$DEPENDENCIES" |
+          release="https://github.com/pyrodit/security-evaluation-workflows/releases/download/cli-v$CLIENT_VERSION"
+          wheel="pyrodit_evaluation_cli-$CLIENT_VERSION-py3-none-any.whl"
+          printf '%s\n' "pyrodit-evaluation-cli @ $release/$wheel --hash=sha256:$CLIENT_SHA256" "$DEPENDENCIES" |
             "$client/bin/python" -I -m pip --isolated install --disable-pip-version-check \
               --only-binary=:all: --require-hashes --no-cache-dir -r /dev/stdin
           "$client/bin/python" -I -m pip --isolated check
           printf '%s\n' "$client/bin" >> "$GITHUB_PATH"
-      - name: Verify the trusted PR and request the selected operation
+      - name: Check the pull request, or measure it
         shell: bash
         env:
-          PYRODIT_MEASURE: ${{ inputs.measure }}
-          PYRODIT_TENANT_ID: ${{ inputs.tenant_id }}
-          PYRODIT_PROJECT_ID: ${{ inputs.project_id }}
-          PYRODIT_HUB_MACHINE_KEY: ${{ secrets.hub_machine_key }}
-        # Keep the request code in the SHA-pinned workflow. Never load caller code.
+          MEASURE: ${{ inputs.measure && '--measure' || '' }}
+          TENANT_ID: ${{ inputs.tenant_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          PYRODIT_EVALUATION_HUB_KEY: ${{ secrets.hub_machine_key }}
+        # The client reads the pull request from the runner's event file, asks GitHub
+        # for one identity token and writes the job summary.
         run: |
-          python3 -I - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          from http.client import HTTPException
-          from importlib.metadata import version
-          from pathlib import Path
-          from urllib.error import HTTPError
-          from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
-          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-
-          AUDIENCE_PREFIX = "urn:mindtro:security:github-evaluation:"
-          SECURITY_ORIGIN = "https://security.pyrodit.com"
-          MAX_REQUEST_BYTES = 4096
-          MAX_RUNNER_CREDENTIAL_CHARS = 16 * 1024
-          MAX_RESPONSE_BYTES = 16384
-          CHECK_ID_HEADER = "X-Evaluation-Check-Id"
-          SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
-          COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
-          CHECK_ID = re.compile(r"[0-9a-f]{32}")
-          JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-
-
-          class PreflightError(Exception):
-              """A failure safe to show in the job summary."""
-
-
-          class NoRedirect(HTTPRedirectHandler):
-              def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  return None
-
-
-          def commit_sha(value):
-              if not isinstance(value, str) or not COMMIT_SHA.fullmatch(value):
-                  raise PreflightError("Invalid commit SHA in the GitHub event.")
-              return value
-
-
-          def repository_id(value):
-              if type(value) is not int or not 0 < value < 10**20:
-                  raise PreflightError("Invalid repository ID in the GitHub event.")
-              return str(value)
-
-
-          def pull_request_event(env):
-              if env.get("GITHUB_EVENT_NAME") != "pull_request" or (
-                  env.get("RUNNER_ENVIRONMENT") != "github-hosted"
-              ):
-                  raise PreflightError("A pull_request on a GitHub-hosted runner is required.")
-              try:
-                  event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
-                  pr = event["pull_request"]
-                  base, head = pr["base"], pr["head"]
-                  base_id = repository_id(base["repo"]["id"])
-                  head_id = repository_id(head["repo"]["id"])
-                  if base_id != head_id:
-                      return None
-                  if base_id != repository_id(event["repository"]["id"]):
-                      raise PreflightError("The GitHub event does not match the base repository.")
-                  number = pr["number"]
-                  base_sha, head_sha = commit_sha(base["sha"]), commit_sha(head["sha"])
-              except (KeyError, TypeError, ValueError, OSError, RecursionError):
-                  raise PreflightError(
-                      "Missing or malformed GitHub pull_request event."
-                  ) from None
-              if (
-                  type(number) is not int
-                  or not 0 < number <= 2**31 - 1
-                  or env.get("GITHUB_REF") != f"refs/pull/{number}/merge"
-                  or base_sha == head_sha
-              ):
-                  raise PreflightError("Invalid PR ref or revision pair in the GitHub event.")
-              return {
-                  "pull_request_number": number,
-                  "merge_sha": commit_sha(env.get("GITHUB_SHA")),
-                  "base_sha": base_sha,
-                  "head_sha": head_sha,
-                  "base_repository_id": base_id,
-                  "head_repository_id": head_id,
-              }
-
-
-          def json_bytes(value, *, sort_keys=False):
-              return json.dumps(
-                  value, ensure_ascii=True, separators=(",", ":"), sort_keys=sort_keys
-              ).encode("ascii")
-
-
-          def evaluation_audience(tenant_id, project_id, event):
-              canonical = json_bytes(
-                  {"tenant_id": tenant_id, "project_id": project_id, "event": event},
-                  sort_keys=True,
-              )
-              return AUDIENCE_PREFIX + hashlib.sha256(canonical).hexdigest()
-
-
-          def oidc_request_url(url, audience):
-              try:
-                  parsed = urlsplit(url)
-                  host = parsed.hostname or ""
-                  if (
-                      parsed.scheme != "https"
-                      or not host.endswith(".actions.githubusercontent.com")
-                      or parsed.port not in (None, 443)
-                      or parsed.username is not None
-                      or any(ord(char) <= 32 or ord(char) >= 127 for char in url)
-                      or any(char in url for char in "#\\")
-                      or any(key == "audience" for key, _ in parse_qsl(parsed.query))
-                  ):
-                      raise ValueError
-              except ValueError:
-                  raise PreflightError("Invalid GitHub runner OIDC endpoint.") from None
-              # Preserve the runner's query; only append our bound audience.
-              query = "&".join(filter(None, (parsed.query, urlencode({"audience": audience}))))
-              return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
-
-
-          def bearer_characters_are_valid(value):
-              return all(33 <= ord(char) <= 126 and char != "," for char in value)
-
-
-          def runner_oidc_credential(env):
-              # This credential goes only to GitHub, not into the Security request.
-              value = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
-              length = len(value)
-              if not length:
-                  raise PreflightError(
-                      "GitHub runner OIDC credential is missing (0 characters). Check id-token: write."
-                  )
-              if length > MAX_RUNNER_CREDENTIAL_CHARS:
-                  raise PreflightError(
-                      f"GitHub runner OIDC credential: {length} characters > "
-                      f"{MAX_RUNNER_CREDENTIAL_CHARS}."
-                  )
-              if not bearer_characters_are_valid(value):
-                  raise PreflightError(
-                      f"GitHub runner OIDC credential contains disallowed characters ({length} characters)."
-                  )
-              return value
-
-
-          def response_check_id(headers):
-              values = headers.get_all(CHECK_ID_HEADER, []) if headers is not None else []
-              return values[0] if len(values) == 1 and CHECK_ID.fullmatch(values[0]) else None
-
-
-          def request_json(opener, request, *, subject="GitHub OIDC", timeout=10):
-              try:
-                  with opener.open(request, timeout=timeout) as response:
-                      if response.status != 200:
-                          raise PreflightError(f"{subject} did not return HTTP 200.")
-                      headers, body = response.headers, response.read(MAX_RESPONSE_BYTES + 1)
-                  if len(body) > MAX_RESPONSE_BYTES:
-                      raise PreflightError(f"{subject} response exceeded the size limit.")
-                  payload = json.loads(body)
-                  if not isinstance(payload, dict):
-                      raise PreflightError(f"{subject} response was not a JSON object.")
-                  return payload, headers, body
-              except HTTPError as error:
-                  with error:
-                      check_id = response_check_id(error.headers) if request.get_method() == "POST" else None
-                      suffix = f" Check ID: {check_id}." if check_id else ""
-                      raise PreflightError(
-                          f"{subject} returned HTTP {error.code}.{suffix}"
-                      ) from None
-              except (ValueError, OSError, HTTPException, RecursionError):
-                  raise PreflightError(f"{subject} response could not be read.") from None
-
-
-          def report(env, message):
-              print(message)
-              if summary := env.get("GITHUB_STEP_SUMMARY"):
-                  with Path(summary).open("a", encoding="utf-8") as out:
-                      out.write(message + "\n")
-
-
-          def require_cli(expected):
-              # The release supplies the wheel set. Never resolve packages from PR inputs.
-              try:
-                  installed = version("pyrodit-evaluation-cli")
-                  from redteam_sdk.evaluation import read_receipt
-                  from redteam_sdk.evaluation_cli import main as cli
-              except ImportError:
-                  raise PreflightError("Evaluation CLI is unavailable. No POST was sent.") from None
-              if installed != expected or not callable(cli) or not callable(read_receipt):
-                  raise PreflightError("Evaluation CLI version mismatch. No POST was sent.")
-
-
-          def wait_for_report(env, receipt):
-              # Only the sanitized receipt and read credential cross this boundary.
-              try:
-                  run = subprocess.run(
-                      [sys.executable, "-I", "-m", "redteam_sdk.evaluation_cli",
-                       "--origin", SECURITY_ORIGIN, "--project", env["PYRODIT_PROJECT_ID"],
-                       "--tenant", env["PYRODIT_TENANT_ID"], "--receipt-stdin", "--format", "summary"],
-                      input=receipt,
-                      env={"PYRODIT_EVALUATION_HUB_KEY": env["PYRODIT_HUB_MACHINE_KEY"]},
-                      capture_output=True, timeout=330, check=False,
-                  )
-                  if run.returncode not in (0, 1) or not run.stdout:
-                      raise PreflightError("Quality report unavailable; the pair was not resubmitted.")
-                  report(env, run.stdout.decode("utf-8").rstrip())
-              except (OSError, subprocess.TimeoutExpired, UnicodeError):
-                  raise PreflightError("Quality report interrupted; the pair was not resubmitted.") from None
-              return run.returncode
-
-
-          def evaluate(env, opener):
-              event = pull_request_event(env)
-              if event is None:
-                  report(env, "Pyrodit C0: no call (fork PR).")
-                  return 0
-              mode = env.get("PYRODIT_MEASURE", "false")
-              if mode not in ("true", "false"):
-                  raise PreflightError("Invalid measure input.")
-              measure = mode == "true"
-              tenant_id = env.get("PYRODIT_TENANT_ID", "")
-              project_id = env.get("PYRODIT_PROJECT_ID", "")
-              if not SCOPE_ID.fullmatch(tenant_id) or not SCOPE_ID.fullmatch(project_id):
-                  raise PreflightError("Configure valid tenant_id and project_id inputs.")
-              hub_key = env.get("PYRODIT_HUB_MACHINE_KEY", "")
-              if (
-                  not hub_key.startswith("pyr_sk_")
-                  or not 18 <= len(hub_key) <= MAX_REQUEST_BYTES
-                  or not bearer_characters_are_valid(hub_key)
-              ):
-                  raise PreflightError("Configure the hub_machine_key secret for this PR.")
-              if measure:
-                  require_cli(env.get("PYRODIT_CLI_VERSION"))
-              runner_token = runner_oidc_credential(env)
-
-              oidc = Request(
-                  oidc_request_url(
-                      env.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""),
-                      evaluation_audience(tenant_id, project_id, event),
-                  ),
-                  headers={
-                      "Authorization": f"Bearer {runner_token}",
-                      "Accept": "application/json",
-                  },
-                  method="GET",
-              )
-              token = request_json(opener, oidc)[0].get("value")
-              if not isinstance(token, str) or not token:
-                  raise PreflightError("GitHub did not return an OIDC token (0 token bytes).")
-              # JSON can contain unpaired surrogates. Count bytes without exposing the value.
-              token_bytes = len(token.encode("utf-8", errors="surrogatepass"))
-              if token_bytes > MAX_REQUEST_BYTES:
-                  raise PreflightError(
-                      f"GitHub OIDC token: {token_bytes} bytes > {MAX_REQUEST_BYTES}."
-                  )
-              if not JWT.fullmatch(token):
-                  raise PreflightError(f"GitHub OIDC token: {token_bytes} bytes; invalid JWT format.")
-              body = json_bytes(
-                  {"tenant_id": tenant_id, "github": {"id_token": token, "event": event}}
-              )
-              subject = "Security measurement" if measure else "Security preflight"
-              if len(body) > MAX_REQUEST_BYTES:
-                  raise PreflightError(
-                      f"{subject} request: {len(body)} bytes > {MAX_REQUEST_BYTES}. "
-                      "No POST was sent."
-                  )
-
-              operation = "measurements" if measure else "preflight"
-              result, headers, raw = request_json(
-                  opener,
-                  Request(
-                      f"{SECURITY_ORIGIN}/api/evaluations/{quote(project_id, safe='')}/{operation}",
-                      data=body,
-                      headers={
-                          "Authorization": f"Bearer {hub_key}",
-                          "Content-Type": "application/json",
-                          "Accept": "application/json",
-                          "User-Agent": "Pyrodit-Evaluation-Preflight/1.0",
-                      },
-                      method="POST",
-                  ),
-                  subject=subject,
-                  timeout=30 if measure else 10,
-              )
-              check_id = response_check_id(headers)
-              if (
-                  check_id is None
-                  or result.get("check_id") != check_id
-                  or result.get("project_id") != project_id
-                  or result.get("base_sha") != event["base_sha"]
-                  or result.get("head_sha") != event["head_sha"]
-              ):
-                  raise PreflightError("Security did not confirm this PR and project.")
-              if measure:
-                  report(env, f"Pyrodit PR #{event['pull_request_number']} · Check ID: {check_id}.\n")
-                  return wait_for_report(env, raw)
-              if (
-                  result.get("status") != "customer_declarations_matched"
-                  or result.get("execution_authorized") is not False
-              ):
-                  raise PreflightError(
-                      "Security did not confirm both declarations without execution."
-                  )
-              report(
-                  env,
-                  f"Pyrodit C0: declarations matched; no evaluation launched. Check ID: {check_id}.\n\n"
-                  f"Base SHA: `{event['base_sha']}`\n\n"
-                  f"Head SHA: `{event['head_sha']}`",
-              )
-              return 0
-
-
-          def main(env, opener):
-              try:
-                  return evaluate(env, opener)
-              except PreflightError as error:
-                  label = "PRIF" if env.get("PYRODIT_MEASURE") == "true" else "C0"
-                  report(env, f"Pyrodit {label}: {error}")
-                  return 1
-
-
-          if __name__ == "__main__":
-              raise SystemExit(main(os.environ, build_opener(ProxyHandler({}), NoRedirect())))
-          PY
+          pyrodit-evaluation github --origin https://security.pyrodit.com \
+            --tenant="$TENANT_ID" --project="$PROJECT_ID" ${MEASURE:+"$MEASURE"}
